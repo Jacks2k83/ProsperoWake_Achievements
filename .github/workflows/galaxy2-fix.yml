@@ -36,13 +36,14 @@ jobs:
       - name: Build
         run: |
           make -C tools/galaxy2-fix
-          file tools/galaxy2-fix/prepara-galaxy2.elf
-          sha256sum tools/galaxy2-fix/prepara-galaxy2.elf | tee SHA256SUMS
+          cd tools/galaxy2-fix
+          file *.elf
+          sha256sum *.elf | tee ../../SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
           name: prepara-galaxy2
-          path: tools/galaxy2-fix/prepara-galaxy2.elf
+          path: tools/galaxy2-fix/*.elf
 
       - name: Publish prerelease
         env:
@@ -50,6 +51,6 @@ jobs:
         run: |
           gh release delete galaxy2-fix -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create galaxy2-fix -R "$GITHUB_REPOSITORY" --prerelease \
-            --target "$GITHUB_SHA" --title "prepara-galaxy2.elf (${GITHUB_SHA::7})" \
-            --notes "PS5 payload: with Porpoise closed, moves fst.bin, uid.sys and title.tmd out of the Wii NAND so Super Mario Galaxy 2 boots. Send it to elfldr on port 9021." \
-            tools/galaxy2-fix/prepara-galaxy2.elf SHA256SUMS
+            --target "$GITHUB_SHA" --title "Galaxy 2 payloads (${GITHUB_SHA::7})" \
+            --notes "PS5 payload: with Porpoise closed, moves fst.bin, uid.sys and title.tmd out of the Wii NAND so Super Mario Galaxy 2 boots. Send it to elfldr on port 9021. vigila-galaxy2.elf does the same automatically each time Porpoise closes after Galaxy 2 was booted (load it once per boot)." \
+            tools/galaxy2-fix/prepara-galaxy2.elf tools/galaxy2-fix/vigila-galaxy2.elf SHA256SUMS
