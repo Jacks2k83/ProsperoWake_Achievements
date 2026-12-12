@@ -1,0 +1,55 @@
+name: Build Galaxy 2 fix payload
+
+# Builds tools/galaxy2-fix/prepara-galaxy2.elf with the PS5 payload SDK and
+# publishes it as a prerelease (tag galaxy2-fix), so the PC can download it
+# without signing in and send it to elfldr (port 9021) on the PS5.
+
+on:
+  push:
+    paths:
+      - tools/galaxy2-fix/**
+      - .github/workflows/galaxy2-fix.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the PS5 payload SDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 make unzip
+          for v in clang clang++ ld.lld llvm-ar llvm-strip llvm-objcopy; do
+            [ -e /usr/bin/$v ] || sudo ln -s /usr/bin/$v-18 /usr/bin/$v || true
+          done
+          curl -fsSL -o sdk.zip https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          sudo unzip -q sdk.zip -d /opt
+          mk=$(find /opt -path '*toolchain/prospero.mk' | head -1)
+          echo "prospero.mk: $mk"
+          echo "PS5_PAYLOAD_SDK=$(dirname "$(dirname "$mk")")" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          make -C tools/galaxy2-fix
+          file tools/galaxy2-fix/prepara-galaxy2.elf
+          sha256sum tools/galaxy2-fix/prepara-galaxy2.elf | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepara-galaxy2
+          path: tools/galaxy2-fix/prepara-galaxy2.elf
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete galaxy2-fix -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create galaxy2-fix -R "$GITHUB_REPOSITORY" --prerelease \
+            --target "$GITHUB_SHA" --title "prepara-galaxy2.elf (${GITHUB_SHA::7})" \
+            --notes "PS5 payload: with Porpoise closed, moves fst.bin, uid.sys and title.tmd out of the Wii NAND so Super Mario Galaxy 2 boots. Send it to elfldr on port 9021." \
+            tools/galaxy2-fix/prepara-galaxy2.elf SHA256SUMS
