@@ -370,6 +370,15 @@ run_v9(const char *proc, const int32_t users[4])
                 opened = h >= 0;
             }
             if (h < 0) continue;
+            /* prime the pad with a live read first (as v8 did): this
+             * populates the device so GetDeviceId/Info return real data. */
+            uint8_t data[120]; memset(data, 0, sizeof data);
+            int32_t rr = -1; int connected = 0;
+            if (f_read && pt_io_write(pid, scratch, data, sizeof data) == 0) {
+                rr = (int32_t)pt_call(pid, f_read, trap, (uint32_t)h, (uint64_t)scratch, 0, 0, 0, 0);
+                if (rr == 0 && mdbg_copyout(pid, scratch, data, sizeof data) == 0)
+                    connected = data[76] != 0;
+            }
             uint16_t vid = 0, pidp = 0; int32_t devid = -1, dr = -1, ir = -1;
             if (f_devid && pt_io_write(pid, scratch, &devid, 4) == 0) {
                 dr = (int32_t)pt_call(pid, f_devid, trap, (uint32_t)h, (uint64_t)scratch, 0, 0, 0, 0);
@@ -386,9 +395,12 @@ run_v9(const char *proc, const int32_t users[4])
             }
             int32_t isds4 = f_isds4 ? (int32_t)pt_call(pid, f_isds4, trap, (uint32_t)h, 0,0,0,0,0) : -1;
             int known_ds4 = (vid == 0x054c && (pidp == 0x05c4 || pidp == 0x09cc || pidp == 0x0ba0));
-            logf_("  scan user=0x%x type=%d idx=%d handle=0x%x opened=%d vid=%04x pid=%04x isDS4=0x%x known=%d\n",
-                  users[u], type, idx, h, opened, vid, pidp, isds4, known_ds4);
-            if (known_ds4 || isds4 > 0) { ds4_handle = h; ds4_opened = opened; }
+            logf_("  scan user=0x%x type=%d idx=%d handle=0x%x opened=%d read=0x%x connected=%d "
+                  "devid=0x%x/0x%x info=0x%x vid=%04x pid=%04x isDS4=0x%x known=%d\n",
+                  users[u], type, idx, h, opened, rr, connected, dr, devid, ir, vid, pidp, isds4, known_ds4);
+            /* pick the DS4 only (by VID/PID, or isDS4 on a connected pad);
+             * never grab the DualSense (054c/0ce6). */
+            if (known_ds4 || (connected && isds4 > 0)) { ds4_handle = h; ds4_opened = opened; }
             else if (opened && f_close) (void)pt_call(pid, f_close, trap, (uint32_t)h, 0,0,0,0,0);
         }
     }
