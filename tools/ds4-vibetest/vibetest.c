@@ -340,17 +340,17 @@ run_target(const char *proc, int use_context, const int32_t users[4])
                 g_test_no++;
                 const char *kind = known_ds4 || ds4 > 0 ? "DS4" :
                     (vid == 0x054c && (pidp == 0x0ce6 || pidp == 0x0df2)) ? "DualSense" : "mando";
-                notify("Vibetest %d: %s%s, %s (usuario %d). Mira la LUZ 3 s y luego 3 vibraciones", g_test_no, proc,
+                notify("Vibetest %d: %s%s, %s (usuario %d). LUZ VERDE 5 s y luego 3 vibraciones", g_test_no, proc,
                        use_context ? " + foco" : "", kind, u + 1);
                 sleep(3);
                 /* A: light bar (proves whether ANY output report reaches the pad) */
                 if (f_light) {
-                    uint8_t red[4] = {255, 0, 0, 0};
+                    uint8_t red[4] = {0, 255, 0, 0};
                     pt_io_write(pid, param, red, 4);
                     int64_t lr = pt_call(pid, f_light, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
-                    logf_("  TEST %d: lightbar(red)=0x%llx\n", g_test_no, (long long)lr);
+                    logf_("  TEST %d: lightbar(green)=0x%llx\n", g_test_no, (long long)lr);
                     (void)sys_ptrace(PT_CONTINUE, pid, 1, 0);
-                    sleep(3);
+                    sleep(5);
                     (void)sys_kill(pid, SIGSTOP);
                     if (wait_stopped(pid, 5000) != 1) goto out_running;
                     int64_t rr2 = f_lightrst ? pt_call(pid, f_lightrst, trap, (uint32_t)h, 0, 0, 0, 0, 0) : -99;
@@ -396,7 +396,7 @@ main(void)
 {
     mkdir(OUT_DIR, 0755);
     g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    logf_("ds4-vibetest 3 fw=0x%08x\n", kernel_get_fw_version());
+    logf_("ds4-vibetest 4 fw=0x%08x\n", kernel_get_fw_version());
 
     int32_t users[4] = {-1, -1, -1, -1};
     (void)sceUserServiceInitialize(NULL);
@@ -407,7 +407,7 @@ main(void)
     notify("Vibetest: empiezo. Ten el DS4 en la mano.");
     sleep(4);
     run_target("SceRemotePlay", 0, users);
-    run_target("SceShellUI", 0, users);
+    run_target("SceRemotePlay", 1, users);
     if (g_test_no == 0)
         notify("Vibetest: no encontré ningún mando conectado. Mira el log.");
     else
