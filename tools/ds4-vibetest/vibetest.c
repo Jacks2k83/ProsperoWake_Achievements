@@ -427,7 +427,7 @@ main(void)
 {
     mkdir(OUT_DIR, 0755);
     g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    logf_("ds4-vibetest 5 fw=0x%08x\n", kernel_get_fw_version());
+    logf_("ds4-vibetest 6 fw=0x%08x\n", kernel_get_fw_version());
 
     int32_t users[4] = {-1, -1, -1, -1};
     (void)sceUserServiceInitialize(NULL);
@@ -437,8 +437,8 @@ main(void)
 
     notify("Vibetest: empiezo. Ten el DS4 en la mano.");
     sleep(4);
-    run_target("SceShellUI", 0, users);
-    run_target("SceShellUI", 1, users);
+    run_target("SceRemotePlay", 0, users);
+    run_target("SceRemotePlay", 1, users);
     if (g_test_no == 0)
         notify("Vibetest: no encontré ningún mando conectado. Mira el log.");
     else
