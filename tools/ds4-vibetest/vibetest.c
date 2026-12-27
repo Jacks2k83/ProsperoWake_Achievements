@@ -258,6 +258,8 @@ run_target(const char *proc, int use_context, const int32_t users[4])
     intptr_t f_login     = lpad ? resolve_sym(pid, lpad, "scePadSetLoginUserNumber") : 0;
     intptr_t f_focus     = lpad ? resolve_sym(pid, lpad, "scePadSetProcessFocus") : 0;
     intptr_t f_malloc    = llibc ? resolve_sym(pid, llibc, "malloc") : 0;
+    intptr_t f_light     = lpad ? resolve_sym(pid, lpad, "scePadSetLightBar") : 0;
+    intptr_t f_lightrst  = lpad ? resolve_sym(pid, lpad, "scePadResetLightBar") : 0;
     intptr_t f_read      = lpad ? resolve_sym(pid, lpad, "scePadReadState") : 0;
     intptr_t f_devid     = lpad ? resolve_sym(pid, lpad, "scePadGetDeviceId") : 0;
     intptr_t f_devinfo   = lpad ? resolve_sym(pid, lpad, "scePadGetDeviceInfo") : 0;
@@ -338,26 +340,39 @@ run_target(const char *proc, int use_context, const int32_t users[4])
                 g_test_no++;
                 const char *kind = known_ds4 || ds4 > 0 ? "DS4" :
                     (vid == 0x054c && (pidp == 0x0ce6 || pidp == 0x0df2)) ? "DualSense" : "mando";
-                notify("Vibetest %d: %s%s, %s (usuario %d). ¿Qué vibra?", g_test_no, proc,
+                notify("Vibetest %d: %s%s, %s (usuario %d). Mira la LUZ 3 s y luego 3 vibraciones", g_test_no, proc,
                        use_context ? " + foco" : "", kind, u + 1);
                 sleep(3);
-                int64_t mr = f_vibmode ? pt_call(pid, f_vibmode, trap, (uint32_t)h, 1, 0, 0, 0, 0) : -99;
-                uint8_t on[2] = {255, 255};
-                pt_io_write(pid, param, on, 2);
-                int64_t vr = pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
-                logf_("  TEST %d (%s): vibmode=0x%llx vibrate(255,255)=0x%llx\n", g_test_no, kind,
-                      (long long)mr, (long long)vr);
-                (void)sys_ptrace(PT_CONTINUE, pid, 1, 0);
-                sleep(2);
-                (void)sys_kill(pid, SIGSTOP);
-                if (wait_stopped(pid, 5000) != 1) {
-                    logf_("  could not re-stop tracee; leaving it running\n");
-                    goto out_running;
+                /* A: light bar (proves whether ANY output report reaches the pad) */
+                if (f_light) {
+                    uint8_t red[4] = {255, 0, 0, 0};
+                    pt_io_write(pid, param, red, 4);
+                    int64_t lr = pt_call(pid, f_light, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
+                    logf_("  TEST %d: lightbar(red)=0x%llx\n", g_test_no, (long long)lr);
+                    (void)sys_ptrace(PT_CONTINUE, pid, 1, 0);
+                    sleep(3);
+                    (void)sys_kill(pid, SIGSTOP);
+                    if (wait_stopped(pid, 5000) != 1) goto out_running;
+                    int64_t rr2 = f_lightrst ? pt_call(pid, f_lightrst, trap, (uint32_t)h, 0, 0, 0, 0, 0) : -99;
+                    logf_("  TEST %d: lightbar reset=0x%llx\n", g_test_no, (long long)rr2);
                 }
-                uint8_t off[2] = {0, 0};
-                pt_io_write(pid, param, off, 2);
-                int64_t vr0 = pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
-                logf_("  TEST %d: vibrate(0,0)=0x%llx\n", g_test_no, (long long)vr0);
+                /* B: vibration with modes 0, 1, 2 */
+                for (int mode = 0; mode <= 2; mode++) {
+                    int64_t mr = f_vibmode ? pt_call(pid, f_vibmode, trap, (uint32_t)h, (uint64_t)mode, 0, 0, 0, 0) : -99;
+                    uint8_t on[2] = {255, 255};
+                    pt_io_write(pid, param, on, 2);
+                    int64_t vr = pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
+                    logf_("  TEST %d: mode=%d vibmode=0x%llx vibrate(255,255)=0x%llx\n", g_test_no, mode,
+                          (long long)mr, (long long)vr);
+                    (void)sys_ptrace(PT_CONTINUE, pid, 1, 0);
+                    sleep(2);
+                    (void)sys_kill(pid, SIGSTOP);
+                    if (wait_stopped(pid, 5000) != 1) goto out_running;
+                    uint8_t off[2] = {0, 0};
+                    pt_io_write(pid, param, off, 2);
+                    (void)pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0, 0, 0, 0);
+                    sleep(1);
+                }
                 sleep(2);
             }
             if (opened && f_close)
@@ -381,7 +396,7 @@ main(void)
 {
     mkdir(OUT_DIR, 0755);
     g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    logf_("ds4-vibetest 2 fw=0x%08x\n", kernel_get_fw_version());
+    logf_("ds4-vibetest 3 fw=0x%08x\n", kernel_get_fw_version());
 
     int32_t users[4] = {-1, -1, -1, -1};
     (void)sceUserServiceInitialize(NULL);
@@ -393,8 +408,6 @@ main(void)
     sleep(4);
     run_target("SceRemotePlay", 0, users);
     run_target("SceShellUI", 0, users);
-    run_target("SceRemotePlay", 1, users);
-    run_target("SceShellUI", 1, users);
     if (g_test_no == 0)
         notify("Vibetest: no encontré ningún mando conectado. Mira el log.");
     else
