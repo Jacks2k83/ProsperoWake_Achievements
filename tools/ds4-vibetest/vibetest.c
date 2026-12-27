@@ -346,44 +346,29 @@ run_target(const char *proc, int use_context, const int32_t users[4])
             if (connected || ds4 > 0 || known_ds4) {
                 const char *kind = known_ds4 || ds4 > 0 ? "DS4" :
                     (vid == 0x054c && (pidp == 0x0ce6 || pidp == 0x0df2)) ? "DualSense" : "mando";
-
-                /* Enable PS4-compatible + PS4-BC vibration once (the proven recipe) */
                 int64_t ec = f_ps4compat ? pt_call(pid, f_ps4compat, trap, (uint32_t)h, 0,0,0,0,0) : -99;
                 int64_t bc = f_bcvib ? pt_call(pid, f_bcvib, trap, (uint32_t)h, 1, 0,0,0,0) : -99;
                 int64_t vm = f_vibmode ? pt_call(pid, f_vibmode, trap, (uint32_t)h, 1, 0,0,0,0) : -99;
                 logf_("  setup: ps4compat=0x%llx bcvib=0x%llx vibmode=0x%llx\n",
                       (long long)ec, (long long)bc, (long long)vm);
-
-                /* helpers that run the target for `secs` seconds so effects are visible */
-                #define RESUME_RUN(secs) do { (void)sys_ptrace(PT_CONTINUE, pid, 1, 0); sleep(secs); \
-                    (void)sys_kill(pid, SIGSTOP); if (wait_stopped(pid, 5000) != 1) goto out_running; } while (0)
-                #define SET_LIGHT(r,g,b) do { uint8_t _c[4]={(r),(g),(b),0}; pt_io_write(pid, param, _c, 4); \
-                    int64_t _lr = f_light ? pt_call(pid, f_light, trap, (uint32_t)h, (uint64_t)param, 0,0,0,0) : -99; \
-                    logf_("    light(%d,%d,%d)=0x%llx\n",(r),(g),(b),(long long)_lr); } while (0)
-                #define SET_VIB(lg,sm) do { uint8_t _v[2]={(sm),(lg)}; pt_io_write(pid, param, _v, 2); \
-                    int64_t _vr = pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0,0,0,0); \
-                    logf_("    vibrate(%d,%d)=0x%llx\n",(lg),(sm),(long long)_vr); } while (0)
-
-                /* 1: light only (green) */
                 g_test_no++;
-                notify("Vibetest %d: %s, %s. 1) SOLO LUZ verde 4 s", g_test_no, proc, kind);
-                sleep(3); SET_LIGHT(0,255,0); RESUME_RUN(4);
-                if (f_lightrst) (void)pt_call(pid, f_lightrst, trap, (uint32_t)h, 0,0,0,0,0);
-
-                /* 2: vibration only */
-                g_test_no++;
-                notify("Vibetest %d: %s, %s. 2) SOLO VIBRACION 2 s", g_test_no, proc, kind);
-                sleep(3); SET_VIB(255,255); RESUME_RUN(2); SET_VIB(0,0);
-
-                /* 3: both at once (red light + vibration) */
-                g_test_no++;
-                notify("Vibetest %d: %s, %s. 3) LUZ roja + VIBRACION a la vez 3 s", g_test_no, proc, kind);
-                sleep(3); SET_LIGHT(255,0,0); SET_VIB(255,255); RESUME_RUN(3);
-                SET_VIB(0,0); if (f_lightrst) (void)pt_call(pid, f_lightrst, trap, (uint32_t)h, 0,0,0,0,0);
-
-                #undef RESUME_RUN
-                #undef SET_LIGHT
-                #undef SET_VIB
+                notify("Vibetest %d: ABRE UN JUEGO DE EDEN AHORA. El DS4 pulsara ~80 s. Dime si sigue vibrando dentro del juego.", g_test_no);
+                /* ~80 s of on/off pulses. SceShellUI runs during each sleep; it is
+                 * only frozen for the brief inject, so the game can launch and run. */
+                for (int cycle = 0; cycle < 40; cycle++) {
+                    f_vibmode ? pt_call(pid, f_vibmode, trap, (uint32_t)h, 1, 0,0,0,0) : 0;
+                    uint8_t on[2]={255,255}; pt_io_write(pid, param, on, 2);
+                    int64_t vr = pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0,0,0,0);
+                    if ((cycle % 5) == 0)
+                        logf_("  cycle %d: vibmode+vibrate=0x%llx handle=0x%x\n", cycle, (long long)vr, h);
+                    (void)sys_ptrace(PT_CONTINUE, pid, 1, 0); sleep(1);
+                    (void)sys_kill(pid, SIGSTOP); if (wait_stopped(pid, 5000) != 1) goto out_running;
+                    uint8_t off[2]={0,0}; pt_io_write(pid, param, off, 2);
+                    (void)pt_call(pid, f_vib, trap, (uint32_t)h, (uint64_t)param, 0,0,0,0);
+                    (void)sys_ptrace(PT_CONTINUE, pid, 1, 0); sleep(1);
+                    (void)sys_kill(pid, SIGSTOP); if (wait_stopped(pid, 5000) != 1) goto out_running;
+                }
+                notify("Vibetest %d: fin de los pulsos. ¿Vibro durante el juego?", g_test_no);
             }
             if (opened && f_close)
                 (void)pt_call(pid, f_close, trap, (uint32_t)h, 0, 0, 0, 0, 0);
@@ -406,7 +391,7 @@ main(void)
 {
     mkdir(OUT_DIR, 0755);
     g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    logf_("ds4-vibetest 7 fw=0x%08x\n", kernel_get_fw_version());
+    logf_("ds4-vibetest 8 fw=0x%08x\n", kernel_get_fw_version());
 
     int32_t users[4] = {-1, -1, -1, -1};
     (void)sceUserServiceInitialize(NULL);
@@ -417,7 +402,6 @@ main(void)
     notify("Vibetest: empiezo. Ten el DS4 en la mano.");
     sleep(4);
     run_target("SceShellUI", 0, users);
-    run_target("SceRemotePlay", 0, users);
     if (g_test_no == 0)
         notify("Vibetest: no encontré ningún mando conectado. Mira el log.");
     else
