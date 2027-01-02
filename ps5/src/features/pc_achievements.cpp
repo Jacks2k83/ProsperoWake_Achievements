@@ -3,7 +3,8 @@
 //
 // Checked a few times a second while the PLAY scene runs, so unlocks are also
 // retroactive: loading a save that already has an item unlocks its achievement.
-// Unlocks live in user/achievements.txt beside settings.ini, one "id time" line
+// Unlocks are announced with the console's own notification (the in-game banner where the
+// console refuses it). Unlocks live in user/achievements.txt beside settings.ini, one "id time" line
 // each, and never touch the game's own save. Titles follow the RetroAchievements
 // set for the game (126 achievements); challenge and side-quest entries come later.
 #include "pc/pc_achievements.h"
@@ -23,11 +24,21 @@
 #include <imgui.h>
 #include <aurora/imgui.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fcntl.h>
+#include <mutex>
+#include <pthread.h>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 
@@ -195,7 +206,7 @@ bool decodeTimg(const u8* base, size_t size, std::vector<Rgba>& out, int& width,
     return true;
 }
 
-struct Icon { bool tried = false; ImTextureID texture = 0; };
+struct Icon { bool tried = false; ImTextureID texture = 0; int width = 0, height = 0; std::vector<Rgba> pixels; bool png = false; };
 Icon sIcons[256];
 
 ImTextureID itemIcon(u8 item) {
@@ -212,8 +223,12 @@ ImTextureID itemIcon(u8 item) {
     const u32 size = JKRReadTypeResource(buffer.data(), u32(buffer.size()), 'TIMG', name, archive);
     std::vector<Rgba> rgba;
     int width = 0, height = 0;
-    if (size && decodeTimg(buffer.data(), size, rgba, width, height))
+    if (size && decodeTimg(buffer.data(), size, rgba, width, height)) {
         icon.texture = aurora_imgui_add_texture(u32(width), u32(height), rgba.data());
+        icon.width = width;
+        icon.height = height;
+        icon.pixels = std::move(rgba); // kept for the PS5 notification's picture
+    }
     return icon.texture;
 }
 
@@ -375,6 +390,297 @@ void save() {
 // The game's small "item get" jingle (as for rupees from a chest), once per announcement.
 void jingle() { mDoAud_seStart(JA_SE_ME_ITEM_GET_S); }
 
+// ---- PS5 notifications
+// An unlock goes out as the console's own notification, with the item's icon and the trophy
+// sound, through libSceNotification's sceNotificationSend (loaded at run time). Where the
+// console refuses it, the in-game banner and jingle stand in. The notification's JSON, its
+// sound names, the Trophies channel, the pause between toasts and the delay after launch
+// follow Porpoise's src/porpoise_notify.cpp (Ruben, GPL-3.0-or-later), which follows PS5SX2's
+// ProsperoNotify.cpp (Spyros, GPL-3.0-or-later).
+#if defined(__PROSPERO__)
+extern "C" {
+int sceKernelLoadStartModule(const char* path, size_t args, const void* argp, uint32_t flags, void* opt, int* res);
+int sceKernelDlsym(int handle, const char* name, void** address);
+int _fstatfs(int fd, void* buffer);
+}
+#endif
+#ifndef PS5_TITLE_ID
+#define PS5_TITLE_ID "PPSA99309"
+#endif
+
+namespace notify {
+struct Toast { int index; std::string message, sub, icon; };
+// Never destroyed: the worker waits on them for good, even while the title exits.
+std::mutex& lock = *new std::mutex;
+std::condition_variable& wake = *new std::condition_variable;
+std::deque<Toast>& queue = *new std::deque<Toast>;
+std::vector<int>& refused = *new std::vector<int>; // sent back to the banner (main thread drains it)
+bool started = false;
+std::atomic<int> state{-1}; // -1 not tried, 1 the console shows them, 0 it refuses them
+std::chrono::steady_clock::time_point readyAt; // a toast in a game's first seconds loses its picture
+
+std::string dirOf(const std::string& file) {
+    const auto slash = file.find_last_of('/');
+    return slash == std::string::npos ? std::string() : file.substr(0, slash + 1);
+}
+std::string userDir() { return dirOf(pc_settings_path() ? pc_settings_path() : ""); }
+
+void note(const std::string& line) {
+    if (FILE* file = std::fopen((userDir() + "notification-log.txt").c_str(), "a")) {
+        std::fprintf(file, "%lld %s\n", static_cast<long long>(std::time(nullptr)), line.c_str());
+        std::fclose(file);
+    }
+}
+
+// The title sees its folder as /app0; the system, which opens the picture itself, sees the
+// same files under /user/data. /app0's mount names the real folder (ShadowMount's nullfs);
+// user/notification-root.txt can name it instead, and /data/homebrew/<title> is the default.
+std::string systemRoot() {
+    static std::string root;
+    if (!root.empty()) return root;
+    if (FILE* file = std::fopen((userDir() + "notification-root.txt").c_str(), "r")) {
+        char line[512] = {};
+        if (std::fgets(line, sizeof(line), file)) root = line;
+        std::fclose(file);
+        while (!root.empty() && (root.back() == '\n' || root.back() == '\r' || root.back() == '/' || root.back() == ' '))
+            root.pop_back();
+    }
+#if defined(__PROSPERO__)
+    if (root.empty()) {
+        struct {
+            uint32_t version, type;
+            uint64_t flags, bsize, iosize, blocks, bfree;
+            int64_t bavail;
+            uint64_t files;
+            int64_t ffree;
+            uint64_t syncwrites, asyncwrites, syncreads, asyncreads, spare[10];
+            uint32_t namemax, owner;
+            int32_t fsid[2];
+            char charspare[80], fstypename[16], mntfromname[88], mntonname[88];
+        } fs{};
+        const int fd = open("/app0", O_RDONLY);
+        if (fd >= 0) {
+            if (_fstatfs(fd, &fs) == 0) {
+                fs.mntfromname[sizeof(fs.mntfromname) - 1] = 0;
+                const std::string from = fs.mntfromname;
+                note("app0 is mounted from " + from + " (" + std::string(fs.fstypename, strnlen(fs.fstypename, 16)) + ")");
+                if (from.rfind("/data/", 0) == 0) root = "/user" + from;
+                else if (from.rfind("/user/data/", 0) == 0) root = from;
+            }
+            close(fd);
+        }
+    }
+#endif
+    if (root.empty()) root = "/user/data/homebrew/" PS5_TITLE_ID;
+    if (root.rfind("/data/", 0) == 0) root = "/user" + root;
+    return root;
+}
+
+u32 crc(const u8* p, size_t n, u32 c) {
+    static u32 table[256];
+    if (!table[1])
+        for (u32 i = 0; i < 256; ++i) {
+            u32 v = i;
+            for (int k = 0; k < 8; ++k) v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            table[i] = v;
+        }
+    c = ~c;
+    while (n--) c = table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+// A PNG with stored (uncompressed) deflate blocks: small icons need nothing better.
+bool writePng(const std::string& path, int width, int height, const std::vector<Rgba>& pixels, int scale) {
+    const int w = width * scale, h = height * scale;
+    std::vector<u8> raw;
+    raw.reserve(size_t(h) * (size_t(w) * 4 + 1));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < w; ++x) {
+            const Rgba& c = pixels[size_t(y / scale) * width + x / scale];
+            raw.insert(raw.end(), {c.r, c.g, c.b, c.a});
+        }
+    }
+    std::vector<u8> z = {0x78, 0x01};
+    for (size_t at = 0; at < raw.size() || at == 0;) {
+        const size_t n = std::min<size_t>(65535, raw.size() - at);
+        z.push_back(at + n == raw.size() ? 1 : 0);
+        z.insert(z.end(), {u8(n), u8(n >> 8), u8(~n), u8(~n >> 8)});
+        z.insert(z.end(), raw.begin() + at, raw.begin() + at + n);
+        at += n;
+        if (!n) break;
+    }
+    u32 a = 1, b = 0;
+    for (const u8 v : raw) { a = (a + v) % 65521; b = (b + a) % 65521; }
+    const u32 adler = b << 16 | a;
+    z.insert(z.end(), {u8(adler >> 24), u8(adler >> 16), u8(adler >> 8), u8(adler)});
+    std::vector<u8> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    auto chunk = [&png](const char* type, const std::vector<u8>& data) {
+        const u32 n = u32(data.size());
+        png.insert(png.end(), {u8(n >> 24), u8(n >> 16), u8(n >> 8), u8(n)});
+        const size_t start = png.size();
+        png.insert(png.end(), type, type + 4);
+        png.insert(png.end(), data.begin(), data.end());
+        const u32 c = crc(&png[start], png.size() - start, 0);
+        png.insert(png.end(), {u8(c >> 24), u8(c >> 16), u8(c >> 8), u8(c)});
+    };
+    chunk("IHDR", {u8(w >> 24), u8(w >> 16), u8(w >> 8), u8(w), u8(h >> 24), u8(h >> 16), u8(h >> 8), u8(h), 8, 6, 0, 0, 0});
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    const bool ok = std::fwrite(png.data(), 1, png.size(), file) == png.size();
+    std::fclose(file);
+    chmod(path.c_str(), 0666);
+    return ok;
+}
+
+// The item's icon as a PNG in user/achievement-icons/, and the path the system opens it by.
+std::string iconFor(u8 item) {
+    if (item == dItemNo_NONE_e) item = dItemNo_TRIFORCE1_e;
+    itemIcon(item);
+    Icon& icon = sIcons[item];
+    if (icon.pixels.empty()) return {};
+    char name[32];
+    std::snprintf(name, sizeof(name), "item-%02x.png", unsigned(item));
+    const std::string folder = userDir() + "achievement-icons/";
+    if (!icon.png) {
+        mkdir(folder.c_str(), 0777);
+        chmod(folder.c_str(), 0777);
+        icon.png = writePng(folder + name, icon.width, icon.height, icon.pixels, icon.width <= 64 ? 2 : 1);
+        if (!icon.png) return {};
+    }
+    return systemRoot() + "/user/achievement-icons/" + name;
+}
+
+std::string quote(const std::string& text) {
+    std::string out = "\"";
+    for (const unsigned char c : text) {
+        if (c == '"' || c == '\\') { out += '\\'; out += char(c); }
+        else if (c == '\n') out += "\\n";
+        else if (c < 0x20) { char esc[8]; std::snprintf(esc, sizeof(esc), "\\u%04x", c); out += esc; }
+        else out += char(c);
+    }
+    return out + "\"";
+}
+
+std::string payload(const Toast& t) {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    tm when{};
+    gmtime_r(&ts.tv_sec, &when);
+    char created[48], id[16];
+    std::snprintf(created, sizeof(created), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", when.tm_year + 1900, when.tm_mon + 1,
+        when.tm_mday, when.tm_hour, when.tm_min, when.tm_sec, int(ts.tv_nsec / 1000000));
+    static unsigned count = 0;
+    std::snprintf(id, sizeof(id), "%u", 100000000u + (unsigned(ts.tv_sec) % 800000u) * 1000u + (count++ % 1000u));
+    std::string j = "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Trophies\","
+        "\"useCaseId\":\"IDC\",\"soundEffect\":\"psfx_trophy_toast\",\"toastOverwriteType\":\"No\","
+        "\"isImmediate\":true,\"priority\":100,\"viewData\":{";
+    if (!t.icon.empty()) j += "\"icon\":{\"type\":\"Url\",\"parameters\":{\"url\":" + quote(t.icon) + "}},";
+    j += "\"message\":{\"body\":" + quote(t.message) + "}";
+    if (!t.sub.empty()) j += ",\"subMessage\":{\"body\":" + quote(t.sub) + "}";
+    j += "}},\"createdDateTime\":" + quote(created) + ",\"localNotificationId\":" + quote(id) + "}";
+    return j;
+}
+
+using SendFn = int (*)(int user, bool logged, const char* payload);
+SendFn sender() {
+#if defined(__PROSPERO__)
+    static bool tried = false;
+    static SendFn send = nullptr;
+    if (tried) return send;
+    tried = true;
+    for (const char* dir : {"/system/common/lib/", "/system/priv/lib/", "/system_ex/common_ex/lib/", "/system_ex/priv_ex/lib/"}) {
+        const std::string path = std::string(dir) + "libSceNotification.sprx";
+        struct stat st;
+        if (stat(path.c_str(), &st) != 0) continue;
+        int result = 0;
+        const int handle = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, &result);
+        note("load " + path + ": " + std::to_string(handle));
+        if (handle < 0) continue;
+        void* address = nullptr;
+        if (sceKernelDlsym(handle, "sceNotificationSend", &address) == 0 && address) send = reinterpret_cast<SendFn>(address);
+        break;
+    }
+    return send;
+#else
+    return nullptr;
+#endif
+}
+
+void* worker(void*) {
+    std::chrono::steady_clock::time_point last{};
+    for (;;) {
+        Toast t;
+        {
+            std::unique_lock<std::mutex> guard(lock);
+            wake.wait(guard, [] { return !queue.empty(); });
+            t = std::move(queue.front());
+            queue.pop_front();
+        }
+        auto when = readyAt;
+        if (last.time_since_epoch().count() && last + std::chrono::milliseconds(6500) > when)
+            when = last + std::chrono::milliseconds(6500);
+        if (state != 0 && when > std::chrono::steady_clock::now()) std::this_thread::sleep_until(when);
+        int rc = -1;
+        if (state != 0)
+            if (SendFn send = sender()) rc = send(0xFE, true, payload(t).c_str());
+        if (state == -1) note("first notification: " + std::to_string(rc) + ", icon " + (t.icon.empty() ? "none" : t.icon));
+        last = std::chrono::steady_clock::now();
+        if (rc == 0) { state = 1; continue; }
+        state = 0;
+        std::lock_guard<std::mutex> guard(lock);
+        refused.push_back(t.index);
+    }
+    return nullptr;
+}
+
+// Main thread. False when the console has refused notifications: show the banner instead.
+bool send(int index, const std::string& message, const std::string& sub, u8 item) {
+#if defined(__PROSPERO__)
+    if (state == 0) return false;
+    Toast t{index, message, sub, iconFor(item)};
+    std::lock_guard<std::mutex> guard(lock);
+    if (!started) {
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, worker, nullptr) != 0) return false;
+        pthread_detach(thread);
+        started = true;
+    }
+    if (queue.size() >= 16) return true;
+    queue.push_back(std::move(t));
+    wake.notify_one();
+    return true;
+#else
+    (void)index; (void)message; (void)sub; (void)item;
+    return false;
+#endif
+}
+}
+
+// Through the console's notifications, or the banner and jingle where it refuses them.
+void announce(int index) {
+    std::string message, sub;
+    u8 item = dItemNo_TRIFORCE1_e;
+    if (index == kTestBanner) {
+        message = pc_menu_text("Test notification");
+        sub = pc_menu_text("Nothing was unlocked.");
+    } else if (index >= 0) {
+        message = pc_menu_text(kAchievements[index].title);
+        sub = pc_menu_text(kAchievements[index].description);
+        item = kAchievements[index].icon;
+    } else {
+        char line[128];
+        std::snprintf(line, sizeof(line), pc_menu_text("%d achievements from your saved progress"), -index);
+        message = line;
+        sub = pc_menu_text("See them in Options > System > Achievements.");
+    }
+    if (notify::send(index, message, sub, item)) return;
+    s.banners.push_back({index, 0});
+    jingle();
+}
+
 void* findPlayer(void* proc, void*) {
     return fpcM_GetName(proc) == fpcNm_PLAY_SCENE_e && dComIfGp_getLinkPlayer() ? proc : nullptr;
 }
@@ -396,16 +702,12 @@ void check(uint64_t now) {
     }
     if (!count) return;
     save();
-    // A save with earlier progress unlocks many at once: one summary, not a queue of banners.
+    // A save with earlier progress unlocks many at once: one summary, not a queue of notices.
     if (count > 3) {
-        s.banners.push_back({-count, 0});
-        jingle();
+        announce(-count);
         return;
     }
-    jingle();
-    for (int k = 0; k < count; ++k) {
-        s.banners.push_back({found[k], 0});
-    }
+    for (int k = 0; k < count; ++k) announce(found[k]);
 }
 
 void drawBanner(uint64_t now) {
@@ -466,6 +768,15 @@ void drawBanner(uint64_t now) {
 void pc_achievements_frame() {
     if (!s.loaded) load();
     const uint64_t now = pc::monotonicNs();
+    if (notify::readyAt.time_since_epoch().count() == 0)
+        notify::readyAt = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    {
+        // Notifications the console refused come back as banners, with one jingle.
+        std::lock_guard<std::mutex> guard(notify::lock);
+        if (!notify::refused.empty()) jingle();
+        for (const int index : notify::refused) s.banners.push_back({index, 0});
+        notify::refused.clear();
+    }
     check(now);
     drawBanner(now);
 }
@@ -522,7 +833,4 @@ bool pc_achievements_row(int index, bool selected, const ImVec4& dim, const ImVe
     return clicked;
 }
 
-void pc_achievements_test_notice() {
-    s.banners.push_back({kTestBanner, 0});
-    jingle();
-}
+void pc_achievements_test_notice() { announce(kTestBanner); }
