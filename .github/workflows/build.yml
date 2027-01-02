@@ -97,6 +97,14 @@ jobs:
       - name: Build RADV, libc.prx and the native tool (PS5_Vulkan)
         working-directory: PS5/PS5_Vulkan
         run: |
+          # zlib.net's fossils link no longer serves the pinned tarball (checksum
+          # mismatch, January 2027): seed it from zlib's GitHub release, which the
+          # script then verifies against the same pinned hash.
+          if [[ ! -f .deps/native/zlib/zlib-1.3.2.tar.gz ]]; then
+            mkdir -p .deps/native/zlib
+            curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
+              https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          fi
           bash tools/setup-native-dependencies.sh
           # The SDK's compiler wrappers follow LLVM_CONFIG. RADV must be compiled
           # by LLVM 22: clang 18's PS5 target gives Mesa's hidden weak entry-point
