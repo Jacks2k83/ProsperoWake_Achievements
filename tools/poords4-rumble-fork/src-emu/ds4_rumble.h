@@ -118,9 +118,18 @@ ds4_rumble_shape(Ds4RumbleShape *shape, uint8_t *large, uint8_t *small,
  * create POORDS4_DATA_DIR "/ds4-rumble-audio" to use the original audio path. */
 #define DS4_RUMBLE_AUDIO_FILE POORDS4_DATA_DIR "/ds4-rumble-audio"
 
+/* Pad mode: relay the captured scePadSetVibration motors by UDP loopback to
+ * the SceShellUI applier (poords4-rumble-applier), which drives the physical
+ * DS4 via libScePad recipe A (proven on FW 13.00 in vibetest v9b). The fork's
+ * own Bluetooth writer does not move this DS4 (054c:05c4 on 13.00), so in pad
+ * mode we bypass it and send {large,small} to the applier on 127.0.0.1:9571. */
+#define DS4_RUMBLE_RELAY_PORT 9571
+
 static struct {
     int enabled;
     int pad_mode;
+    int relay_sock;
+    struct sockaddr_in relay_to;
     pid_t pid;
     intptr_t args;
     uint64_t pad_told_ms, next_ms, last_send, last_block_ms, window_ms, next_report;
@@ -128,7 +137,7 @@ static struct {
     int announced;
     uint8_t large, small, peak_large, peak_small;
     Ds4RumbleShape shape;
-} g_ds4_rumble = {.pid = -1};
+} g_ds4_rumble = {.pid = -1, .relay_sock = -1};
 
 /* Main thread, once the DS4 reader runs and before any game is served. */
 static void
@@ -143,6 +152,15 @@ ds4_rumble_start(void)
     }
     poords4_log("[PoorDS4] DS4 RUMBLE source=%s\n",
                 g_ds4_rumble.pad_mode ? "pad (scePadSetVibration)" : "haptic-audio");
+    if (g_ds4_rumble.pad_mode) {
+        g_ds4_rumble.relay_sock = socket(AF_INET, SOCK_DGRAM, 0);
+        memset(&g_ds4_rumble.relay_to, 0, sizeof g_ds4_rumble.relay_to);
+        g_ds4_rumble.relay_to.sin_family = AF_INET;
+        g_ds4_rumble.relay_to.sin_port = htons(DS4_RUMBLE_RELAY_PORT);
+        g_ds4_rumble.relay_to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        poords4_log("[PoorDS4] DS4 RUMBLE pad relay sock=%d -> 127.0.0.1:%d\n",
+                    g_ds4_rumble.relay_sock, DS4_RUMBLE_RELAY_PORT);
+    }
     if (!ds4_bt_writer_start()) {
         /* No writer: leave the game's haptic import alone as well. */
         g_ds4_rumble.enabled = 0;
@@ -153,8 +171,15 @@ ds4_rumble_start(void)
 static void
 ds4_rumble_send(uint8_t large, uint8_t small, uint64_t now)
 {
-    if (ds4_bt_writer_feed(large, small))
+    if (g_ds4_rumble.pad_mode && g_ds4_rumble.relay_sock >= 0) {
+        unsigned char pkt[2] = { large, small };
+        (void)sendto(g_ds4_rumble.relay_sock, pkt, sizeof pkt, 0,
+                     (struct sockaddr *)&g_ds4_rumble.relay_to,
+                     sizeof g_ds4_rumble.relay_to);
         g_ds4_rumble.sent++;
+    } else if (ds4_bt_writer_feed(large, small)) {
+        g_ds4_rumble.sent++;
+    }
     g_ds4_rumble.large = large;
     g_ds4_rumble.small = small;
     g_ds4_rumble.last_send = now;
